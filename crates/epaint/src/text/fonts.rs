@@ -406,6 +406,13 @@ impl FontsView<'_> {
         self.fonts.glyphs.atlas().image().clone()
     }
 
+    /// The font atlas, as [`Fonts::texture_atlas`]: its texels can be read by reference
+    /// (`texture_atlas().image()`) instead of copying the whole atlas with [`Self::image`].
+    #[inline]
+    pub fn texture_atlas(&self) -> &TextureAtlas {
+        self.fonts.glyphs.atlas()
+    }
+
     /// Current size of the font image.
     /// Pass this to [`crate::Tessellator`].
     pub fn font_image_size(&self) -> [usize; 2] {

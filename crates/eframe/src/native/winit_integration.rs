@@ -42,6 +42,29 @@ pub enum PassMode {
     LogicOnly,
 }
 
+/// The viewport whose pass draws `viewport_id`: itself, unless it is an immediate viewport, which
+/// its parent's pass draws, or the parent's parent's when that one is immediate too, up to the
+/// first ancestor that isn't (the root at the latest).
+///
+/// `lookup` gives a viewport's parent and whether it is immediate (`None`: no such viewport), and
+/// `viewport_count` bounds the walk. `None` when the chain is broken or loops back on itself.
+pub fn viewport_that_draws(
+    viewport_id: ViewportId,
+    viewport_count: usize,
+    lookup: impl Fn(ViewportId) -> Option<(ViewportId, bool)>,
+) -> Option<ViewportId> {
+    let mut id = viewport_id;
+    // Every step goes one parent up: more steps than there are viewports means a loop.
+    for _ in 0..=viewport_count {
+        let (parent, is_immediate) = lookup(id)?;
+        if id == ViewportId::ROOT || !is_immediate {
+            return Some(id);
+        }
+        id = parent;
+    }
+    None
+}
+
 /// Create an egui context, restoring it from storage if possible.
 pub fn create_egui_context(storage: Option<&dyn crate::Storage>) -> egui::Context {
     profiling::function_scope!();
@@ -249,6 +272,56 @@ pub(crate) fn on_accesskit_window_event(
             // so there's no need to repaint.
             EventResult::Wait
         }
+    }
+}
+
+#[cfg(test)]
+mod viewport_that_draws_tests {
+    use super::viewport_that_draws;
+    use egui::ViewportId;
+
+    /// (viewport, parent, immediate)
+    fn draws(tree: &[(ViewportId, ViewportId, bool)], id: ViewportId) -> Option<ViewportId> {
+        viewport_that_draws(id, tree.len(), |id| {
+            tree.iter()
+                .find(|(this, _, _)| *this == id)
+                .map(|(_, parent, immediate)| (*parent, *immediate))
+        })
+    }
+
+    #[test]
+    fn immediate_viewports_are_drawn_by_the_first_ancestor_that_is_not_immediate() {
+        let root = ViewportId::ROOT;
+        let deferred = ViewportId::from_hash_of("deferred");
+        let dialog = ViewportId::from_hash_of("dialog");
+        let nested = ViewportId::from_hash_of("nested");
+        let in_deferred = ViewportId::from_hash_of("in deferred");
+        let tree = [
+            (root, root, true), // the root has no callback of its own either
+            (deferred, root, false),
+            (dialog, root, true),
+            (nested, dialog, true),
+            (in_deferred, deferred, true),
+        ];
+        assert_eq!(draws(&tree, root), Some(root));
+        assert_eq!(draws(&tree, deferred), Some(deferred));
+        assert_eq!(draws(&tree, dialog), Some(root));
+        assert_eq!(draws(&tree, nested), Some(root));
+        assert_eq!(draws(&tree, in_deferred), Some(deferred));
+    }
+
+    #[test]
+    fn a_broken_or_looping_chain_draws_nothing() {
+        let root = ViewportId::ROOT;
+        let a = ViewportId::from_hash_of("a");
+        let b = ViewportId::from_hash_of("b");
+        let orphan = ViewportId::from_hash_of("orphan");
+        let gone = ViewportId::from_hash_of("gone");
+        let tree = [(root, root, true), (a, b, true), (b, a, true), (orphan, gone, true)];
+        assert_eq!(draws(&tree, a), None);
+        assert_eq!(draws(&tree, b), None);
+        assert_eq!(draws(&tree, orphan), None);
+        assert_eq!(draws(&tree, gone), None);
     }
 }
 

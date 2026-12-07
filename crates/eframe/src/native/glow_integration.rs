@@ -671,31 +671,30 @@ impl GlowWinitRunning<'_> {
         let mut frame_timer = crate::stopwatch::Stopwatch::new();
         frame_timer.start();
 
-        let parent_window = {
+        // An immediate viewport can't be rendered by itself: the pass of the viewport that draws it
+        // (its parent, or the first of its ancestors that isn't immediate) does.
+        let drawing_window = {
             let glutin = self.glutin.borrow();
-            let viewport = &glutin.viewports[&viewport_id];
-            let is_immediate = viewport.viewport_ui_cb.is_none();
-            if is_immediate && viewport_id != ViewportId::ROOT {
-                // This will only happen if this is an immediate viewport.
-                // That means that the viewport cannot be rendered by itself and needs his parent to be rendered.
-                match glutin
+            match viewport_that_draws(&glutin.viewports, viewport_id) {
+                Some(drawing_id) if drawing_id == viewport_id => None,
+                Some(drawing_id) => match glutin
                     .viewports
-                    .get(&viewport.ids.parent)
-                    .and_then(|parent| parent.window.as_ref())
+                    .get(&drawing_id)
+                    .and_then(|drawing| drawing.window.as_ref())
                 {
                     Some(window) => Some(window.id()),
                     None => return EventResult::Wait,
-                }
-            } else {
-                None
+                },
+                None => return EventResult::Wait,
             }
         };
-        if let Some(parent_window) = parent_window {
-            // The parent's pass runs now, at this window's own redraw, rather than at the
-            // parent's next one: a Wayland compositor sends no frame callbacks to a window it
+        if let Some(drawing_window) = drawing_window {
+            // That pass runs now, at this window's own redraw, rather than at the drawing
+            // window's next one: a Wayland compositor sends no frame callbacks to a window it
             // isn't showing (another workspace), so a parent out of sight never redraws, and its
-            // immediate viewports, shown, answered nothing.
-            return self.run_ui_and_paint(event_loop, parent_window, mode);
+            // immediate viewports, shown, answered nothing. The drawing viewport isn't immediate,
+            // so this goes one level deep only.
+            return self.run_ui_and_paint(event_loop, drawing_window, mode);
         }
 
         let (raw_input, viewport_ui_cb, is_visible, show_ui) = {
@@ -2065,6 +2064,17 @@ fn is_viewport_or_descendant_visible(
         child.ids.parent == viewport_id
             && child.ids.this != viewport_id // ROOT is its own parent; avoid self-recursion.
             && is_viewport_or_descendant_visible(viewports, child.ids.this)
+    })
+}
+
+/// See [`super::winit_integration::viewport_that_draws`].
+fn viewport_that_draws(
+    viewports: &OrderedViewportIdMap<Viewport>,
+    viewport_id: ViewportId,
+) -> Option<ViewportId> {
+    super::winit_integration::viewport_that_draws(viewport_id, viewports.len(), |id| {
+        let viewport = viewports.get(&id)?;
+        Some((viewport.ids.parent, viewport.viewport_ui_cb.is_none()))
     })
 }
 

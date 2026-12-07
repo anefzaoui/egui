@@ -645,29 +645,27 @@ impl WgpuWinitRunning<'_> {
             return Ok(EventResult::Wait);
         };
 
-        // An immediate viewport is drawn by its parent's pass: that runs now, at this window's own
-        // redraw, rather than at the parent's next one, which a Wayland compositor withholds from a
-        // window it isn't showing (another workspace).
-        let parent_window = {
+        // An immediate viewport is drawn by its parent's pass (or by the first of its ancestors that
+        // isn't immediate): that runs now, at this window's own redraw, rather than at the drawing
+        // window's next one, which a Wayland compositor withholds from a window it isn't showing
+        // (another workspace). The drawing viewport isn't immediate, so this goes one level deep.
+        let drawing_window = {
             let shared = self.shared.borrow();
-            match shared.viewports.get(&viewport_id) {
-                Some(viewport)
-                    if viewport_id != ViewportId::ROOT && viewport.viewport_ui_cb.is_none() =>
+            match viewport_that_draws(&shared.viewports, viewport_id) {
+                Some(drawing_id) if drawing_id == viewport_id => None,
+                Some(drawing_id) => match shared
+                    .viewports
+                    .get(&drawing_id)
+                    .and_then(|drawing| drawing.window.as_ref())
                 {
-                    match shared
-                        .viewports
-                        .get(&viewport.ids.parent)
-                        .and_then(|parent| parent.window.as_ref())
-                    {
-                        Some(window) => Some(window.id()),
-                        None => return Ok(EventResult::Wait),
-                    }
-                }
-                _ => None,
+                    Some(window) => Some(window.id()),
+                    None => return Ok(EventResult::Wait),
+                },
+                None => return Ok(EventResult::Wait),
             }
         };
-        if let Some(parent_window) = parent_window {
-            return self.run_ui_and_paint(parent_window, event_loop, mode);
+        if let Some(drawing_window) = drawing_window {
+            return self.run_ui_and_paint(drawing_window, event_loop, mode);
         }
 
         profiling::finish_frame!();
@@ -1295,6 +1293,14 @@ fn is_viewport_or_descendant_visible(viewports: &Viewports, viewport_id: Viewpor
         child.ids.parent == viewport_id
             && child.ids.this != viewport_id
             && is_viewport_or_descendant_visible(viewports, child.ids.this)
+    })
+}
+
+/// See [`winit_integration::viewport_that_draws`].
+fn viewport_that_draws(viewports: &Viewports, viewport_id: ViewportId) -> Option<ViewportId> {
+    winit_integration::viewport_that_draws(viewport_id, viewports.len(), |id| {
+        let viewport = viewports.get(&id)?;
+        Some((viewport.ids.parent, viewport.viewport_ui_cb.is_none()))
     })
 }
 

@@ -317,7 +317,12 @@ mod viewport_that_draws_tests {
         let b = ViewportId::from_hash_of("b");
         let orphan = ViewportId::from_hash_of("orphan");
         let gone = ViewportId::from_hash_of("gone");
-        let tree = [(root, root, true), (a, b, true), (b, a, true), (orphan, gone, true)];
+        let tree = [
+            (root, root, true),
+            (a, b, true),
+            (b, a, true),
+            (orphan, gone, true),
+        ];
         assert_eq!(draws(&tree, a), None);
         assert_eq!(draws(&tree, b), None);
         assert_eq!(draws(&tree, orphan), None);

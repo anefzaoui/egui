@@ -1514,16 +1514,17 @@ impl GlutinWindowContext {
         log::debug!("trying to create glutin Display with config: {config_template_builder:?}");
 
         // Create GL display. This may probably create a window too on most platforms. Definitely on `MS windows`. Never on Android.
+        let window_attributes = egui_winit::apply_monitor_to_window_attributes(
+            egui_winit::create_winit_window_attributes(egui_ctx, viewport_builder.clone()),
+            &viewport_builder,
+            event_loop,
+        );
         let display_builder = glutin_winit::DisplayBuilder::new()
             // we might want to expose this option to users in the future. maybe using an env var or using native_options.
             //
             // The justification for FallbackEgl over PreferEgl is at https://github.com/emilk/egui/pull/2526#issuecomment-1400229576 .
             .with_preference(glutin_winit::ApiPreference::FallbackEgl)
-            .with_window_attributes(Some(egui_winit::apply_monitor_to_window_attributes(
-                egui_winit::create_winit_window_attributes(egui_ctx, viewport_builder.clone()),
-                &viewport_builder,
-                event_loop,
-            )));
+            .with_window_attributes(Some(window_attributes.clone()));
 
         let (window, gl_config) = {
             profiling::scope!("DisplayBuilder::build");
@@ -1539,18 +1540,28 @@ impl GlutinWindowContext {
                 reason = "the config picker can only refuse by unwinding"
             )]
             let built = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                let pick = |config: Option<glutin::config::Config>| {
+                    let Some(config) = config else {
+                        std::panic::resume_unwind(Box::new(NoMatchingConfig));
+                    };
+                    log::debug!(
+                        "using the first config from config picker closure. config: {config:?}"
+                    );
+                    config
+                };
+                #[cfg(target_os = "windows")]
+                if native_options.wgl_only {
+                    return build_with_wgl(
+                        event_loop,
+                        window_attributes,
+                        config_template_builder.clone(),
+                        pick,
+                    );
+                }
                 display_builder.build(
                     event_loop,
                     config_template_builder.clone(),
-                    |mut config_iterator| {
-                        let Some(config) = config_iterator.next() else {
-                            std::panic::resume_unwind(Box::new(NoMatchingConfig));
-                        };
-                        log::debug!(
-                            "using the first config from config picker closure. config: {config:?}"
-                        );
-                        config
-                    },
+                    |mut config_iterator| pick(config_iterator.next()),
                 )
             }));
             match built {
@@ -2534,4 +2545,31 @@ mod tests {
         assert_eq!(result, Ok("compat"));
         assert_eq!(tried, ["core", "es", "compat"]);
     }
+}
+
+/// What [`glutin_winit::DisplayBuilder::build`] does on Windows, without its second try with EGL.
+#[cfg(target_os = "windows")]
+fn build_with_wgl(
+    event_loop: &ActiveEventLoop,
+    window_attributes: winit::window::WindowAttributes,
+    template: glutin::config::ConfigTemplateBuilder,
+    pick: impl FnOnce(Option<glutin::config::Config>) -> glutin::config::Config,
+) -> std::result::Result<(Option<Window>, glutin::config::Config), Box<dyn std::error::Error>> {
+    use glutin::display::{Display, DisplayApiPreference};
+    use raw_window_handle::HasDisplayHandle as _;
+
+    // The window first: WGL reads its functions through one.
+    let window = event_loop.create_window(window_attributes)?;
+    let handle = window.window_handle()?.as_raw();
+    #[expect(unsafe_code)]
+    // SAFETY: the display's and the window's handles are valid: both live through these calls.
+    let config = unsafe {
+        let display = Display::new(
+            event_loop.display_handle()?.as_raw(),
+            DisplayApiPreference::Wgl(Some(handle)),
+        )?;
+        let template = template.compatible_with_native_window(handle).build();
+        pick(display.find_configs(template)?.next())
+    };
+    Ok((Some(window), config))
 }

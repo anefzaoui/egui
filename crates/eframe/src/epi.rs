@@ -326,6 +326,12 @@ pub struct NativeOptions {
     /// `egui` doesn't need the stencil buffer, so the default value is 0.
     pub stencil_buffer: u8,
 
+    /// Windows, with [`Renderer::Glow`]: this app draws with WGL only. When WGL can't be used, its
+    /// error is returned and EGL isn't tried.
+    ///
+    /// Defaults to `false`. Other systems ignore it.
+    pub wgl_only: bool,
+
     /// What rendering backend to use.
     #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
     pub renderer: Renderer,
@@ -477,6 +483,7 @@ impl Default for NativeOptions {
             multisampling: 0,
             depth_buffer: 0,
             stencil_buffer: 0,
+            wgl_only: false,
 
             #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
             renderer: Renderer::default(),

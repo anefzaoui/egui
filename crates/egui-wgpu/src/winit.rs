@@ -23,6 +23,12 @@ struct SurfaceState {
     resizing: bool,
     needs_reconfigure: bool,
     needs_recreate: bool,
+
+    /// See [`Painter::set_surface_background`].
+    background: Option<epaint::Color32>,
+
+    /// See [`Painter::set_size_ahead`].
+    size_ahead: Option<[NonZeroU32; 2]>,
 }
 
 /// The size to configure a window's surface at, and the factor egui
@@ -226,7 +232,60 @@ impl Painter {
         surface_state
             .surface
             .configure(&render_state.device, &surf_config);
+
+        // Configuring can make a new swap chain, which starts with a black background.
+        Self::apply_surface_background(surface_state);
     }
+
+    /// The color the system shows in the part of a viewport's window that its last frame doesn't
+    /// cover: a window that grows is shown at its new size before the first frame of that size is
+    /// presented.
+    ///
+    /// Only Direct3D 12 has one (with the `dx12-surface-background` feature), and only shows it
+    /// where the swap chain doesn't stretch the frame to the window (`DXGI_SCALING_NONE`). It is
+    /// black until set. Elsewhere this does nothing.
+    ///
+    /// Call this after [`Self::set_window`]; it is cheap when the color hasn't changed.
+    pub fn set_surface_background(&mut self, viewport_id: ViewportId, color: epaint::Color32) {
+        if let Some(surface_state) = self.surfaces.get_mut(&viewport_id)
+            && surface_state.background != Some(color)
+        {
+            surface_state.background = Some(color);
+            Self::apply_surface_background(surface_state);
+        }
+    }
+
+    /// Paint a viewport at this size (in pixels) instead of its window's, for a window about to
+    /// take it; `None` once it has.
+    pub fn set_size_ahead(&mut self, viewport_id: ViewportId, size: Option<[NonZeroU32; 2]>) {
+        if let Some(surface_state) = self.surfaces.get_mut(&viewport_id) {
+            surface_state.size_ahead = size;
+        }
+    }
+
+    #[cfg(all(target_os = "windows", feature = "dx12-surface-background"))]
+    fn apply_surface_background(surface_state: &SurfaceState) {
+        let Some(color) = surface_state.background else {
+            return;
+        };
+        // The same layout as `DXGI_RGBA`: four `f32`, red first.
+        let rgba: [f32; 4] = color.to_opaque().to_normalized_gamma_f32();
+        // SAFETY: `as_hal::<Dx12>()` returns `None` unless this surface is backed by wgpu's
+        // Direct3D 12 backend; the swap chain is only told a color, which it copies.
+        let result = unsafe {
+            surface_state
+                .surface
+                .as_hal::<wgpu::hal::api::Dx12>()
+                .and_then(|surface| surface.swap_chain())
+                .map(|swap_chain| swap_chain.SetBackgroundColor((&raw const rgba).cast()))
+        };
+        if let Some(Err(err)) = result {
+            log::debug!("Failed to set the swap chain's background color: {err}");
+        }
+    }
+
+    #[cfg(not(all(target_os = "windows", feature = "dx12-surface-background")))]
+    fn apply_surface_background(_surface_state: &SurfaceState) {}
 
     /// Drop the existing [`wgpu::Surface`] for `viewport_id` and create a fresh one for the
     /// given window via [`wgpu::Instance::create_surface`], then configure it.
@@ -253,6 +312,12 @@ impl Painter {
             old_state.window_height,
             old_state.resizing,
         );
+        // The new surface starts without either.
+        if let Some(surface_state) = self.surfaces.get_mut(&viewport_id) {
+            surface_state.size_ahead = old_state.size_ahead;
+            surface_state.background = old_state.background;
+            Self::apply_surface_background(surface_state);
+        }
         Ok(())
     }
 
@@ -413,6 +478,8 @@ impl Painter {
                 resizing,
                 needs_reconfigure: false,
                 needs_recreate: false,
+                background: None,
+                size_ahead: None,
             },
         );
         let Some(width) = NonZeroU32::new(width) else {
@@ -661,11 +728,20 @@ impl Painter {
         // The window can change size between its `Resized` event and this paint (e.g. a
         // resize requested by the app this frame). Match the surface to the window now, so
         // the frame is drawn at the window's size instead of being stretched to it.
+        // Or to the size it is about to take: see `set_size_ahead`.
         let inner_size = window.inner_size();
-        if let (Some(width), Some(height)) = (
-            NonZeroU32::new(inner_size.width),
-            NonZeroU32::new(inner_size.height),
-        ) && self.render_state.is_some()
+        let size = self
+            .surfaces
+            .get(&viewport_id)
+            .and_then(|s| s.size_ahead)
+            .or_else(|| {
+                Some([
+                    NonZeroU32::new(inner_size.width)?,
+                    NonZeroU32::new(inner_size.height)?,
+                ])
+            });
+        if let Some([width, height]) = size
+            && self.render_state.is_some()
             && self
                 .surfaces
                 .get(&viewport_id)

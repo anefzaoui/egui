@@ -1307,6 +1307,87 @@ fn viewport_that_draws(viewports: &Viewports, viewport_id: ViewportId) -> Option
 /// How long a parent waits before it tries again to make a child's window that couldn't be made.
 const PAINT_AGAIN_AFTER: core::time::Duration = core::time::Duration::from_millis(100);
 
+/// A larger size a window is about to take.
+struct Growth {
+    points: egui::Vec2,
+    pixels: [NonZeroU32; 2],
+}
+
+/// Whether a window gets smaller in neither direction by going from one size to another.
+fn only_grows([old_w, old_h]: [u32; 2], [new_w, new_h]: [u32; 2]) -> bool {
+    new_w >= old_w && new_h >= old_h
+}
+
+/// The pending `InnerSize` of a shown window that only grows by it, taken out of its commands:
+/// the pass is laid out and painted at that size first and the window takes it after, so what
+/// the new part shows is there when it does. (The other way round, the window shows its new part
+/// empty until the pass is painted.) Windows only, where a frame larger than the window is cut
+/// at its edge.
+fn take_growth(
+    egui_ctx: &egui::Context,
+    viewport: &mut Viewport,
+    painter: &egui_wgpu::winit::Painter,
+) -> Option<Growth> {
+    if !cfg!(target_os = "windows") || viewport.show_after_first_paint {
+        return None;
+    }
+    let window = viewport.window.as_ref()?;
+    if window.is_visible() != Some(true)
+        || window.is_minimized() == Some(true)
+        || window.is_maximized()
+    {
+        return None;
+    }
+    let at = viewport
+        .deferred_commands
+        .iter()
+        .rposition(|c| matches!(c, egui::ViewportCommand::InnerSize(_)))?;
+    let egui::ViewportCommand::InnerSize(points) = viewport.deferred_commands[at] else {
+        return None;
+    };
+    let px = (points * egui_winit::pixels_per_point(egui_ctx, window)).round();
+    let (now, new) = (window.inner_size().into(), [px.x as u32, px.y as u32]);
+    if new == now {
+        return None;
+    }
+    if !only_grows(now, new) {
+        // The window takes this size right away and keeps showing its last frame, cut, until the
+        // pass is painted. Resizing the swap chain drops a frame still on its way to the screen,
+        // which would leave the one before it there: let it arrive first.
+        wait_for_frame(painter);
+        return None;
+    }
+    let pixels = [NonZeroU32::new(new[0])?, NonZeroU32::new(new[1])?];
+    viewport
+        .deferred_commands
+        .retain(|c| !matches!(c, egui::ViewportCommand::InnerSize(_)));
+    Some(Growth { points, pixels })
+}
+
+/// Waits until the frame just presented is on the screen: the GPU has drawn it, and the
+/// compositor has shown it.
+#[cfg(target_os = "windows")]
+#[expect(unsafe_code)]
+fn wait_for_frame(painter: &egui_wgpu::winit::Painter) {
+    if let Some(render_state) = painter.render_state() {
+        let wait = egui_wgpu::wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(core::time::Duration::from_millis(100)),
+        };
+        if let Err(err) = render_state.device.poll(wait) {
+            log::debug!("The GPU hasn't finished the frame before a resize: {err}");
+        }
+    }
+    // The first composition can be one that had already started without it.
+    for _ in 0..2 {
+        // SAFETY: takes nothing, only waits.
+        unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn wait_for_frame(_painter: &egui_wgpu::winit::Painter) {}
+
 fn render_immediate_viewport(
     beginning: Instant,
     shared: &RefCell<SharedState>,
@@ -1320,6 +1401,7 @@ fn render_immediate_viewport(
         mut viewport_ui_cb,
     } = immediate_viewport;
 
+    let growth;
     let input = {
         let SharedState {
             egui_ctx,
@@ -1354,6 +1436,8 @@ fn render_immediate_viewport(
 
         // Apply the builder's changes (e.g. a new `inner_size`) before this pass rather than
         // after it is painted, so the pass is laid out and drawn at the size the window has.
+        // Except where the window only grows: see `take_growth`.
+        growth = take_growth(egui_ctx, viewport, painter);
         viewport.process_commands(egui_ctx, vec![]);
 
         // A window that couldn't be made is tried again at its parent's next pass. The UI runs
@@ -1369,6 +1453,9 @@ fn render_immediate_viewport(
                 ..Default::default()
             },
         };
+        if let Some(growth) = &growth {
+            input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, growth.points));
+        }
         input.viewports = viewports
             .iter()
             .map(|(id, viewport)| (*id, viewport.info.clone()))
@@ -1433,6 +1520,10 @@ fn render_immediate_viewport(
         }
     }
 
+    if let Some(growth) = &growth {
+        painter.set_size_ahead(ids.this, Some(growth.pixels));
+    }
+
     let clipped_primitives = egui_ctx.tessellate(shapes, pixels_per_point);
     // Inside its parent's frame: the parent paints after it, with shapes that can use a texture
     // freed meanwhile, so the frees wait for the parent's paint.
@@ -1449,6 +1540,18 @@ fn render_immediate_viewport(
     });
     if core::mem::take(&mut viewport.show_after_first_paint) {
         window.set_visible(true);
+    }
+    if let Some(growth) = growth {
+        wait_for_frame(painter);
+        egui_winit::process_viewport_commands(
+            &egui_ctx,
+            &mut viewport.info,
+            vec![egui::ViewportCommand::InnerSize(growth.points)],
+            window,
+            egui_winit,
+            &mut viewport.actions_requested,
+        );
+        painter.set_size_ahead(ids.this, None);
     }
 
     // As in the regular frame path, an `IMEAllowed` command must take effect before this
@@ -1645,5 +1748,15 @@ fn initialize_or_update_viewport<'a>(
 
             entry.into_mut()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_window_smaller_in_one_direction_does_not_only_grow() {
+        let only_grows = |new| super::only_grows([548, 241], new);
+        assert!(only_grows([548, 412]) && only_grows([600, 412]));
+        assert!(!only_grows([548, 200]) && !only_grows([500, 412]));
     }
 }

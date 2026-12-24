@@ -23,6 +23,9 @@ struct SurfaceState {
     resizing: bool,
     needs_reconfigure: bool,
     needs_recreate: bool,
+
+    /// See [`Painter::set_size_ahead`].
+    size_ahead: Option<[NonZeroU32; 2]>,
 }
 
 /// The size to configure a window's surface at, and the factor egui
@@ -228,6 +231,14 @@ impl Painter {
             .configure(&render_state.device, &surf_config);
     }
 
+    /// Paint a viewport at this size (in pixels) instead of its window's, for a window about to
+    /// take it; `None` once it has.
+    pub fn set_size_ahead(&mut self, viewport_id: ViewportId, size: Option<[NonZeroU32; 2]>) {
+        if let Some(surface_state) = self.surfaces.get_mut(&viewport_id) {
+            surface_state.size_ahead = size;
+        }
+    }
+
     /// Drop the existing [`wgpu::Surface`] for `viewport_id` and create a fresh one for the
     /// given window via [`wgpu::Instance::create_surface`], then configure it.
     ///
@@ -253,6 +264,10 @@ impl Painter {
             old_state.window_height,
             old_state.resizing,
         );
+        // The new surface starts without it.
+        if let Some(surface_state) = self.surfaces.get_mut(&viewport_id) {
+            surface_state.size_ahead = old_state.size_ahead;
+        }
         Ok(())
     }
 
@@ -413,6 +428,7 @@ impl Painter {
                 resizing,
                 needs_reconfigure: false,
                 needs_recreate: false,
+                size_ahead: None,
             },
         );
         let Some(width) = NonZeroU32::new(width) else {
@@ -661,11 +677,20 @@ impl Painter {
         // The window can change size between its `Resized` event and this paint (e.g. a
         // resize requested by the app this frame). Match the surface to the window now, so
         // the frame is drawn at the window's size instead of being stretched to it.
+        // Or to the size it is about to take: see `set_size_ahead`.
         let inner_size = window.inner_size();
-        if let (Some(width), Some(height)) = (
-            NonZeroU32::new(inner_size.width),
-            NonZeroU32::new(inner_size.height),
-        ) && self.render_state.is_some()
+        let size = self
+            .surfaces
+            .get(&viewport_id)
+            .and_then(|s| s.size_ahead)
+            .or_else(|| {
+                Some([
+                    NonZeroU32::new(inner_size.width)?,
+                    NonZeroU32::new(inner_size.height)?,
+                ])
+            });
+        if let Some([width, height]) = size
+            && self.render_state.is_some()
             && self
                 .surfaces
                 .get(&viewport_id)

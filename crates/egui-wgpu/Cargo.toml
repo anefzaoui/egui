@@ -28,6 +28,7 @@ rustdoc-args = ["--generate-link-to-definition"]
 default = [
   "fragile-send-sync-non-atomic-wasm",
   "macos-window-resize-jitter-fix",
+  "dx12-surface-background",
   "wgpu/default",
   "wgpu/webgl", # A very important fallback for web support
 ]
@@ -55,6 +56,11 @@ fragile-send-sync-non-atomic-wasm = ["wgpu/fragile-send-sync-non-atomic-wasm"]
 ## This requires the `wgpu/metal` backend. Disable this feature if you want to use egui-wgpu
 ## with a different backend (e.g. Vulkan or GL) on macOS without pulling in Metal.
 macos-window-resize-jitter-fix = ["wgpu/metal"]
+
+## Enables [`winit::Painter::set_surface_background`] on Windows, for windows drawn with Direct3D 12.
+## This requires the `wgpu/dx12` backend. Disable this feature if you want to use egui-wgpu
+## with a different backend (e.g. Vulkan or GL) on Windows without pulling in Direct3D 12.
+dx12-surface-background = ["wgpu/dx12"]
 
 [dependencies]
 epaint = { workspace = true, default-features = false, features = ["bytemuck"] }

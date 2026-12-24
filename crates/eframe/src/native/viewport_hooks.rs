@@ -43,6 +43,16 @@ pub trait ViewportHooks: Send + Sync {
         vsync
     }
 
+    /// wgpu: the color `viewport`'s window shows where its last frame doesn't reach, asked before
+    /// each of its paints. A window that grows is shown at its new size before the first frame of
+    /// that size: with Direct3D 12 and a swap chain that isn't stretched, the new part is black
+    /// for that moment unless a color is given here. Give the color the window is filled with.
+    ///
+    /// Used on Windows with Direct3D 12 only (`egui-wgpu`'s `dx12-surface-background` feature).
+    fn window_background(&self, _viewport: egui::ViewportId) -> Option<egui::Color32> {
+        None
+    }
+
     /// OpenGL (glow): `viewport` wasn't painted this time. eframe couldn't make its OpenGL
     /// context current on the window, the window has no OpenGL surface (one couldn't be made for
     /// it), or the frame couldn't be shown (its buffer swap failed). eframe logs it, keeps the
@@ -79,7 +89,6 @@ pub(crate) fn with(f: impl FnOnce(&dyn ViewportHooks)) {
 }
 
 /// The installed hooks' answer, or `default` without hooks.
-#[cfg(feature = "glow")]
 pub(crate) fn ask<R>(default: R, f: impl FnOnce(&dyn ViewportHooks) -> R) -> R {
     let hooks = HOOKS.read().clone();
     match hooks {

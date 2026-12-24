@@ -902,6 +902,7 @@ impl WgpuWinitRunning<'_> {
                     true
                 }
             });
+            set_surface_background(painter, viewport_id);
             let vsync_secs = painter.paint_and_update_textures(
                 viewport_id,
                 pixels_per_point,
@@ -1388,6 +1389,14 @@ fn wait_for_frame(painter: &egui_wgpu::winit::Painter) {
 #[cfg(not(target_os = "windows"))]
 fn wait_for_frame(_painter: &egui_wgpu::winit::Painter) {}
 
+/// Tells the painter the color [`crate::ViewportHooks::window_background`] gives this window.
+fn set_surface_background(painter: &mut egui_wgpu::winit::Painter, viewport_id: ViewportId) {
+    let color = super::viewport_hooks::ask(None, |hooks| hooks.window_background(viewport_id));
+    if let Some(color) = color {
+        painter.set_surface_background(viewport_id, color);
+    }
+}
+
 fn render_immediate_viewport(
     beginning: Instant,
     shared: &RefCell<SharedState>,
@@ -1520,6 +1529,7 @@ fn render_immediate_viewport(
         }
     }
 
+    set_surface_background(painter, ids.this);
     if let Some(growth) = &growth {
         painter.set_size_ahead(ids.this, Some(growth.pixels));
     }

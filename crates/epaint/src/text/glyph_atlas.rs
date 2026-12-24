@@ -68,6 +68,10 @@ pub(crate) struct OutlineGlyph {
 pub(crate) struct RasterGlyphAllocation {
     pub allocation: GlyphAllocation,
     pub advance_px: f32,
+
+    /// The rasterizer can draw this glyph between two pixels:
+    /// see [`GlyphRasterizer::subpixel_positioning`].
+    pub subpixel_positioning: bool,
 }
 
 // ----------------------------------------------------------------------------
@@ -91,7 +95,7 @@ pub(crate) enum SubpixelBin {
 
 impl SubpixelBin {
     /// Bin the given position and return the new integral coordinate.
-    fn new(pos: f32) -> (i32, Self) {
+    pub fn new(pos: f32) -> (i32, Self) {
         let trunc = pos as i32;
         let fract = pos - trunc as f32;
 
@@ -199,7 +203,7 @@ impl OutlineGlyphKey {
     }
 }
 
-/// Hash of `(priority, cluster, family, pixels_per_point, font_size)`,
+/// Hash of `(priority, cluster, family, pixels_per_point, font_size, bin)`,
 /// so that cache lookups do not allocate.
 #[derive(Hash, PartialEq, Eq)]
 struct RasterGlyphKey(u64);
@@ -213,6 +217,7 @@ impl RasterGlyphKey {
         family: &FontFamily,
         pixels_per_point: f32,
         font_size: f32,
+        bin: SubpixelBin,
     ) -> Self {
         Self(crate::util::hash((
             priority,
@@ -220,6 +225,7 @@ impl RasterGlyphKey {
             family,
             pixels_per_point.to_bits(),
             font_size.to_bits(),
+            bin,
         )))
     }
 }
@@ -421,7 +427,7 @@ impl GlyphAtlas {
     /// The rasterizers are asked in order, and the first to return `Some` wins.
     ///
     /// Failures are cached too, so the (potentially slow) rasterizers
-    /// are asked at most once per cluster and size.
+    /// are asked at most once per cluster, size and subpixel bin.
     ///
     /// See [`Self::allocate_bitmap`] for what happens when the atlas is full.
     pub fn allocate_raster<'r>(
@@ -432,8 +438,9 @@ impl GlyphAtlas {
         family: &FontFamily,
         pixels_per_point: f32,
         font_size: f32,
+        bin: SubpixelBin,
     ) -> Option<RasterGlyphAllocation> {
-        let key = RasterGlyphKey::new(priority, cluster, family, pixels_per_point, font_size);
+        let key = RasterGlyphKey::new(priority, cluster, family, pixels_per_point, font_size, bin);
         if let Some(allocation) = self.raster_glyphs.get(&key) {
             return *allocation;
         }
@@ -441,13 +448,17 @@ impl GlyphAtlas {
             cluster,
             family,
             font_size_px: font_size * pixels_per_point,
-            subpixel_offset_px: 0.0,
+            subpixel_offset_px: bin.as_float(),
         };
         let allocation = rasterizers
             .into_iter()
             .filter(|rasterizer| rasterizer.priority == priority)
-            .find_map(|rasterizer| (rasterizer.rasterize)(&request))
-            .and_then(|RasterizedGlyph { bitmap, advance_px }| {
+            .find_map(|rasterizer| {
+                let glyph = (rasterizer.rasterize)(&request)?;
+                Some((glyph, rasterizer.subpixel_positioning))
+            })
+            .and_then(|(glyph, subpixel_positioning)| {
+                let RasterizedGlyph { bitmap, advance_px } = glyph;
                 let is_color = bitmap.is_color;
                 let transfer = Self::transfer_function(&self.atlas, is_color);
                 let uv_rect =
@@ -455,6 +466,7 @@ impl GlyphAtlas {
                 Some(RasterGlyphAllocation {
                     allocation: GlyphAllocation { uv_rect, is_color },
                     advance_px,
+                    subpixel_positioning: subpixel_positioning && !is_color,
                 })
             });
         self.raster_glyphs.insert(key, allocation);

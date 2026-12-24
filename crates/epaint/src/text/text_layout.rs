@@ -25,7 +25,7 @@ use super::{
     LineBreakKind, LineBreaker, PlacedRow, Row, RowVisuals, TextDirection, VariationCoords,
     family::FamilyKey,
     font_face::{ClusterGlyph, FontFace, GlyphInfo, ShapedCluster, ShapedGlyph},
-    glyph_atlas::{GlyphAllocation, OutlineGlyph, RasterGlyphAllocation},
+    glyph_atlas::{GlyphAllocation, OutlineGlyph, RasterGlyphAllocation, SubpixelBin},
     line_break::is_mandatory_break,
 };
 
@@ -515,8 +515,19 @@ fn emit_cluster_glyphs(
                 cluster_text,
                 ctx.pixels_per_point,
                 ctx.font_size,
+                SubpixelBin::Zero,
             ) {
-                raster_glyph(ctx, paragraph, chr, &raster, face_metrics)
+                let placed = place_raster(
+                    fonts,
+                    FontPriority::Lowest,
+                    ctx.family,
+                    cluster_text,
+                    ctx.pixels_per_point,
+                    ctx.font_size,
+                    &raster,
+                    paragraph.cursor_x_px,
+                );
+                raster_glyph(ctx, paragraph, chr, &raster, placed, face_metrics)
             } else {
                 // Use the fallback font face (not run.font_key which returned NOTDEF).
                 let fallback_key = fonts.resolve_face(ctx.family, chr);
@@ -618,23 +629,56 @@ fn allocate_glyph_info(
     )
 }
 
-/// Emit one glyph for a rasterized cluster and advance the cursor.
+/// Where to draw a rasterized cluster at `h_pos_px`, and which bitmap.
+///
+/// The nearest whole pixel, or for a rasterizer with
+/// [`subpixel_positioning`](crate::text::GlyphRasterizer::subpixel_positioning)
+/// the pixel and the bitmap drawn for the nearest quarter of one,
+/// as [`FontsImpl::allocate_glyph`] does for outline glyphs.
+#[expect(clippy::too_many_arguments)]
+fn place_raster(
+    fonts: &mut FontsImpl,
+    priority: FontPriority,
+    family: FamilyKey,
+    cluster: &str,
+    pixels_per_point: f32,
+    font_size: f32,
+    raster: &RasterGlyphAllocation,
+    h_pos_px: f32,
+) -> OutlineGlyph {
+    let whole_pixel = OutlineGlyph {
+        allocation: raster.allocation,
+        x_px: h_pos_px.round() as i32,
+    };
+    // CJK scripts would hog the atlas with four bitmaps per character.
+    if !raster.subpixel_positioning || cluster.chars().any(is_cjk) {
+        return whole_pixel;
+    }
+    let (x_px, bin) = SubpixelBin::new(h_pos_px);
+    if bin == SubpixelBin::Zero {
+        return whole_pixel;
+    }
+    fonts
+        .rasterize_cluster(priority, family, cluster, pixels_per_point, font_size, bin)
+        .map_or(whole_pixel, |binned| OutlineGlyph {
+            allocation: binned.allocation,
+            x_px,
+        })
+}
+
+/// Emit one glyph for a rasterized cluster, drawn as `placed` says ([`place_raster`]),
+/// and advance the cursor.
 fn raster_glyph(
     ctx: &ShapingContext,
     paragraph: &mut Paragraph,
     chr: char,
     raster: &RasterGlyphAllocation,
+    placed: OutlineGlyph,
     face_metrics: &StyledMetrics,
 ) -> Glyph {
-    let physical_x = paragraph.cursor_x_px.round() as i32;
+    let OutlineGlyph { allocation, x_px } = placed;
     paragraph.cursor_x_px += raster.advance_px;
-    ctx.glyph(
-        chr,
-        physical_x,
-        raster.advance_px,
-        face_metrics,
-        raster.allocation,
-    )
+    ctx.glyph(chr, x_px, raster.advance_px, face_metrics, allocation)
 }
 
 /// Emit the glyphs of a run that a [`GlyphRasterizer`](crate::text::GlyphRasterizer) rendered,
@@ -643,6 +687,7 @@ fn raster_glyph(
 /// The run is one grapheme cluster: its first char gets the bitmap,
 /// and the rest zero-width continuation glyphs.
 fn layout_raster_run(
+    fonts: &mut FontsImpl,
     ctx: &mut ShapingContext,
     paragraph: &mut Paragraph,
     run_text: &str,
@@ -657,7 +702,17 @@ fn layout_raster_run(
     ctx.is_first_glyph_in_section = false;
 
     let face_metrics = ctx.font_metrics.clone();
-    let glyph = raster_glyph(ctx, paragraph, chr, raster, &face_metrics);
+    let placed = place_raster(
+        fonts,
+        FontPriority::Highest,
+        ctx.family,
+        run_text,
+        ctx.pixels_per_point,
+        ctx.font_size,
+        raster,
+        paragraph.cursor_x_px,
+    );
+    let glyph = raster_glyph(ctx, paragraph, chr, raster, placed, &face_metrics);
     paragraph.glyphs.push(glyph);
     emit_continuation_glyphs(
         ctx,
@@ -780,7 +835,7 @@ fn layout_section(
             let run_text = &segment[run.byte_range.as_usize()];
             ctx.bidi_level = run.bidi_level;
             if let Some(raster) = &run.raster {
-                layout_raster_run(&mut ctx, paragraph, run_text, raster);
+                layout_raster_run(fonts, &mut ctx, paragraph, run_text, raster);
                 continue;
             }
             let Some(font_face) = fonts.face(run.font_key) else {
@@ -1193,6 +1248,7 @@ fn replace_last_glyph_with_overflow_character(
             overflow_character.encode_utf8(&mut utf8),
             pixels_per_point,
             font_size,
+            SubpixelBin::Zero,
         );
 
         let (face_key, font_face_metrics, glyph_info) = if raster.is_some() {
@@ -1238,10 +1294,16 @@ fn replace_last_glyph_with_overflow_character(
                 allocation: replacement_glyph_alloc,
                 x_px,
             } = match &raster {
-                Some(raster) => OutlineGlyph {
-                    allocation: raster.allocation,
-                    x_px: (overflow_glyph_x * pixels_per_point).round() as i32,
-                },
+                Some(raster) => place_raster(
+                    fonts,
+                    FontPriority::Highest,
+                    family,
+                    overflow_character.encode_utf8(&mut utf8),
+                    pixels_per_point,
+                    font_size,
+                    raster,
+                    overflow_glyph_x * pixels_per_point,
+                ),
                 None => allocate_glyph_info(
                     fonts,
                     face_key,
@@ -1913,6 +1975,7 @@ fn segment_into_runs(
             grapheme_str,
             ctx.pixels_per_point,
             ctx.font_size,
+            SubpixelBin::Zero,
         ) {
             out.push(TextRun {
                 font_key: FontFaceKey::INVALID,
@@ -2729,6 +2792,58 @@ mod tests {
                 ("한".to_owned(), FontFamily::Monospace),
             ]
         );
+    }
+
+    /// A letter is drawn where the layout puts it, to a quarter pixel: the pixel it is drawn at
+    /// plus the offset its bitmap was drawn for. Rounded to whole pixels while the advances are
+    /// not, some letters of a word touch and others have a gap between them.
+    #[test]
+    fn subpixel_rasterizer_draws_each_glyph_where_it_is_laid_out() {
+        let advance_px = 5.4;
+        let glyphs_of = |subpixel_positioning: bool| {
+            // The bitmap of each offset has a width of its own, to tell them apart below.
+            let rasterizer = GlyphRasterizer::new(
+                unique_test_key(),
+                move |request: &GlyphRasterizerRequest<'_>| {
+                    let width = 1 + (request.subpixel_offset_px * 4.0).round() as usize;
+                    Some(RasterizedGlyph {
+                        bitmap: GlyphBitmap {
+                            image: ColorImage::new([width, 1], vec![Color32::WHITE; width]),
+                            offset_px: Vec2::ZERO,
+                            is_color: false,
+                        },
+                        advance_px,
+                    })
+                },
+            )
+            .with_priority(FontPriority::Highest)
+            .with_subpixel_positioning(subpixel_positioning);
+            let mut fonts = test_fonts().with_glyph_rasterizer(rasterizer);
+            let job = LayoutJob::simple(
+                "advanced".into(),
+                FontId::default(),
+                Color32::WHITE,
+                f32::INFINITY,
+            );
+            let galley = layout(&mut fonts, 1.0, job.into());
+            galley.rows[0]
+                .glyphs
+                .iter()
+                .map(|glyph| glyph.pos.x + (glyph.uv_rect.size.x - 1.0) / 4.0)
+                .collect::<Vec<f32>>()
+        };
+
+        for (i, x) in glyphs_of(true).into_iter().enumerate() {
+            let laid_out = i as f32 * advance_px;
+            assert!(
+                (x - laid_out).abs() <= 0.126,
+                "glyph {i} is laid out at {laid_out} and drawn at {x}"
+            );
+        }
+        // One that can't shift its glyphs is only asked for whole pixels.
+        for x in glyphs_of(false) {
+            assert_eq!(x, x.round());
+        }
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub struct GlyphRasterizerRequest<'a> {
     pub font_size_px: f32,
 
     /// Horizontal offset from the pixel grid in physical pixels.
+    ///
+    /// Zero, unless the rasterizer asked for [`GlyphRasterizer::subpixel_positioning`].
     pub subpixel_offset_px: f32,
 }
 
@@ -66,7 +68,8 @@ type RasterizeFn =
 /// they are asked in the order they were added, and the first to return `Some` wins.
 ///
 /// Results (and failures) are cached per cluster, family, and size,
-/// so each rasterizer is asked at most once per such combination.
+/// so each rasterizer is asked at most once per such combination
+/// (and per subpixel offset, with [`Self::subpixel_positioning`]).
 ///
 /// Every rasterizer has a [`Self::key`], which makes installing it idempotent:
 /// adding one when a rasterizer with the same key is already installed is a no-op.
@@ -88,6 +91,16 @@ pub struct GlyphRasterizer {
     /// Is this a fallback ([`FontPriority::Lowest`], the default),
     /// or does it override the installed fonts ([`FontPriority::Highest`])?
     pub priority: FontPriority,
+
+    /// Does it draw a glyph shifted by [`GlyphRasterizerRequest::subpixel_offset_px`]?
+    ///
+    /// If so it is asked for up to four bitmaps of each cluster (at 0, ¼, ½ and ¾ of a pixel),
+    /// so glyphs with fractional advances are drawn where the layout puts them.
+    /// If not (the default), each glyph is drawn at the nearest whole pixel,
+    /// which spaces glyphs with fractional advances unevenly.
+    ///
+    /// Color glyphs and CJK characters are always at whole pixels, to save atlas space.
+    pub subpixel_positioning: bool,
 }
 
 impl GlyphRasterizer {
@@ -108,6 +121,7 @@ impl GlyphRasterizer {
             key: key.into(),
             rasterize: Arc::new(rasterize),
             priority: FontPriority::Lowest,
+            subpixel_positioning: false,
         }
     }
 
@@ -116,6 +130,13 @@ impl GlyphRasterizer {
     #[inline]
     pub fn with_priority(mut self, priority: FontPriority) -> Self {
         self.priority = priority;
+        self
+    }
+
+    /// See [`Self::subpixel_positioning`].
+    #[inline]
+    pub fn with_subpixel_positioning(mut self, subpixel_positioning: bool) -> Self {
+        self.subpixel_positioning = subpixel_positioning;
         self
     }
 

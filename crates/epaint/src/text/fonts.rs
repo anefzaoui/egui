@@ -11,7 +11,9 @@ use crate::{
         font_face::{FontFace, GlyphInfo, ShapedCluster, ShapedGlyph},
         font_provider::FontProviders,
         galley_cache::GalleyCache,
-        glyph_atlas::{GlyphAllocation, GlyphAtlas, OutlineGlyph, RasterGlyphAllocation},
+        glyph_atlas::{
+            GlyphAllocation, GlyphAtlas, OutlineGlyph, RasterGlyphAllocation, SubpixelBin,
+        },
         styled_metrics::StyledMetrics,
         text_layout::layout,
     },
@@ -857,6 +859,7 @@ impl FontsImpl {
         cluster: &str,
         pixels_per_point: f32,
         font_size: f32,
+        bin: SubpixelBin,
     ) -> Option<RasterGlyphAllocation> {
         if !self.has_glyph_rasterizer(priority) {
             return None;
@@ -869,6 +872,7 @@ impl FontsImpl {
             family_name,
             pixels_per_point,
             font_size,
+            bin,
         )
     }
 
@@ -920,6 +924,7 @@ impl FontsImpl {
             cluster,
             pixels_per_point,
             font_size,
+            SubpixelBin::Zero,
         ) {
             return raster;
         }
@@ -935,12 +940,14 @@ impl FontsImpl {
                 family_name,
                 pixels_per_point,
                 font_size,
+                SubpixelBin::Zero,
             )
             .unwrap_or_else(|| {
                 // Only if the atlas cannot hold a tiny box: advance, but draw nothing.
                 RasterGlyphAllocation {
                     allocation: GlyphAllocation::default(),
                     advance_px: 0.0,
+                    subpixel_positioning: false,
                 }
             })
     }
